@@ -6076,6 +6076,24 @@ int kvm_arch_process_async_events(CPUState *cs)
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
 
+    if (env->mmio_mce_pending) {
+        env->mmio_mce_pending = false;
+        /*
+         * KVM has completed or paused the instruction that made the failed
+         * MMIO access (see kvm_arch_handle_mmio_error()), so state is
+         * consistent. Roll the registers back to the failing access so the
+         * #MC is fault-like, then inject it. kvm_mce_inject_local() raises
+         * CPU_INTERRUPT_MCE, which the block below queues as a #MC.
+         */
+        kvm_cpu_synchronize_state(cs);
+        if (env->mmio_mce_regs_valid) {
+            memcpy(env->regs, env->mmio_mce_regs, sizeof(env->regs));
+            env->eip = env->mmio_mce_eip;
+            env->eflags = env->mmio_mce_eflags;
+        }
+        kvm_mce_inject_local(cpu, env->mmio_mce_paddr, BUS_MCEERR_AR);
+    }
+
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_MCE)) {
         /* We must not raise CPU_INTERRUPT_MCE if it's not supported. */
         assert(env->mcg_cap);
@@ -6689,25 +6707,74 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
     return ret;
 }
 
+/*
+ * Snapshot GPRs/RIP/RFLAGS during a KVM_EXIT_MMIO without touching env's
+ * main register copy or vcpu_dirty. KVM_GET_REGS syncs the emulator's
+ * register cache, so for a rep string instruction RCX/RSI/RDI reflect the
+ * current iteration, and RIP is still the start of the instruction.
+ */
+static bool kvm_mmio_mce_snapshot_regs(X86CPU *cpu)
+{
+    CPUX86State *env = &cpu->env;
+    struct kvm_regs r;
+
+    if (kvm_vcpu_ioctl(CPU(cpu), KVM_GET_REGS, &r) < 0) {
+        return false;
+    }
+    env->mmio_mce_regs[R_EAX] = r.rax;
+    env->mmio_mce_regs[R_EBX] = r.rbx;
+    env->mmio_mce_regs[R_ECX] = r.rcx;
+    env->mmio_mce_regs[R_EDX] = r.rdx;
+    env->mmio_mce_regs[R_ESI] = r.rsi;
+    env->mmio_mce_regs[R_EDI] = r.rdi;
+    env->mmio_mce_regs[R_ESP] = r.rsp;
+    env->mmio_mce_regs[R_EBP] = r.rbp;
+#ifdef TARGET_X86_64
+    env->mmio_mce_regs[8] = r.r8;
+    env->mmio_mce_regs[9] = r.r9;
+    env->mmio_mce_regs[10] = r.r10;
+    env->mmio_mce_regs[11] = r.r11;
+    env->mmio_mce_regs[12] = r.r12;
+    env->mmio_mce_regs[13] = r.r13;
+    env->mmio_mce_regs[14] = r.r14;
+    env->mmio_mce_regs[15] = r.r15;
+#endif
+    env->mmio_mce_eflags = r.rflags;
+    env->mmio_mce_eip = r.rip;
+    return true;
+}
+
 int kvm_arch_handle_mmio_error(CPUState *cpu, struct kvm_run *run,
                                MemTxResult mmio_res)
 {
-    if (mmio_res & MEMTX_ERROR) {
-        bql_lock();
-        kvm_mce_inject_local(X86_CPU(cpu), run->mmio.phys_addr,
-                             BUS_MCEERR_AR);
-        bql_unlock();
-        /*
-         * kvm_arch_process_async_events() — which converts
-         * CPU_INTERRUPT_MCE into a queued #MC exception via
-         * kvm_queue_exception() — is only called at the top of
-         * kvm_cpu_exec(), not on each inner loop iteration.
-         * Exit the loop so the next kvm_cpu_exec() invocation
-         * delivers the MCE to the guest before re-entering KVM.
-         */
-        return cpu_test_interrupt(cpu, CPU_INTERRUPT_MCE) ? EXCP_INTERRUPT : 0;
+    CPUX86State *env = &X86_CPU(cpu)->env;
+
+    if (!(mmio_res & MEMTX_ERROR)) {
+        return 0;
     }
 
+    /*
+     * One instruction can make several MMIO exits (rep string instructions,
+     * accesses split into 8-byte fragments), and guest state is only
+     * consistent once KVM finishes the instruction (or pauses a rep string
+     * instruction to re-enter the guest). Injecting here would raise a
+     * recursive #MC (triple fault) on the next failing exit, and would write
+     * back register state KVM has not finished updating.
+     *
+     * Instead, remember the first failing address and the register state at
+     * that point, and set exit_request: kvm_cpu_exec() then re-enters KVM_RUN
+     * (which completes the pending MMIO) and leaves as soon as KVM would
+     * re-enter the guest. kvm_arch_process_async_events() then rolls the
+     * registers back to the failing access and injects a single #MC, as
+     * hardware would. Later failures in the same instruction complete with
+     * garbage data.
+     */
+    if (!env->mmio_mce_pending) {
+        env->mmio_mce_pending = true;
+        env->mmio_mce_paddr = run->mmio.phys_addr;
+        env->mmio_mce_regs_valid = kvm_mmio_mce_snapshot_regs(X86_CPU(cpu));
+        qatomic_set(&cpu->exit_request, true);
+    }
     return 0;
 }
 

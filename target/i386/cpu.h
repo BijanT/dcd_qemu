@@ -2207,6 +2207,18 @@ typedef struct CPUArchState {
     uint64_t msr_rapl_power_unit;
     uint64_t msr_pkg_energy_status;
 
+    /*
+     * Failed MMIO access awaiting a #MC; see kvm_arch_handle_mmio_error().
+     * mmio_mce_regs/eip/eflags snapshot the architectural state at the first
+     * failing access, restored before injection so the #MC is fault-like.
+     */
+    bool mmio_mce_pending;
+    bool mmio_mce_regs_valid;
+    hwaddr mmio_mce_paddr;
+    target_ulong mmio_mce_regs[CPU_NB_REGS];
+    target_ulong mmio_mce_eip;
+    target_ulong mmio_mce_eflags;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
