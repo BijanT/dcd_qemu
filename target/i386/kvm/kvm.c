@@ -60,6 +60,7 @@
 #include "hw/i386/topology.h"
 #include "hw/i386/x86-iommu.h"
 #include "hw/i386/e820_memory_layout.h"
+#include "hw/cxl/cxl_host.h"
 
 #include "hw/xen/xen.h"
 
@@ -697,6 +698,9 @@ static int kvm_get_mce_cap_supported(KVMState *s, uint64_t *mce_cap,
     return kvm_ioctl(s, KVM_X86_GET_MCE_CAP_SUPPORTED, mce_cap);
 }
 
+/* The bank used to report memory errors to the guest */
+#define KVM_MCE_BANK 9
+
 static void kvm_mce_inject_common(X86CPU *cpu, hwaddr paddr, int code,
                                   bool force_local)
 {
@@ -750,7 +754,7 @@ static void kvm_mce_inject_common(X86CPU *cpu, hwaddr paddr, int code,
         flags = 0;
     }
 
-    cpu_x86_inject_mce(NULL, cpu, 9, status, mcg_status, paddr,
+    cpu_x86_inject_mce(NULL, cpu, KVM_MCE_BANK, status, mcg_status, paddr,
                        (MCM_ADDR_PHYS << 6) | 0xc, flags);
 }
 
@@ -3636,6 +3640,21 @@ int kvm_arch_init(MachineState *ms, KVMState *s)
         if (ret < 0) {
             error_report("failed to disable KVM quirks 0x%" PRIx64,
                          quirks_to_disable);
+            return ret;
+        }
+    }
+
+    /*
+     * KVM can't emulate every instruction, notably those that are EVEX encoded
+     * (AVX-512). Ask it to tell us when such an instruction accesses an address
+     * without a memslot, so accesses to revoked CXL DC extents can raise a #MC
+     * rather than a #UD; see kvm_handle_mmio_emul_failure().
+     */
+    if (kvm_check_extension(s, KVM_CAP_X86_MMIO_EMUL_FAULT_EXIT)) {
+        ret = kvm_vm_enable_cap(s, KVM_CAP_X86_MMIO_EMUL_FAULT_EXIT, 0, 1);
+        if (ret < 0) {
+            error_report("failed to enable exits on MMIO emulation failure: %s",
+                         strerror(-ret));
             return ret;
         }
     }
@@ -6575,6 +6594,82 @@ static int kvm_handle_hypercall(X86CPU *cpu, struct kvm_run *run)
 
 #define VMX_INVALID_GUEST_STATE 0x80000021
 
+/*
+ * Check if cpu_x86_inject_mce() would deliver an uncorrected error to the
+ * guest, rather than silently dropping it.
+ */
+static bool kvm_mce_deliverable(X86CPU *cpu)
+{
+    CPUX86State *env = &cpu->env;
+
+    /* The guest can change the CTL MSRs, so get their current values. */
+    bql_lock();
+    kvm_cpu_synchronize_state(CPU(cpu));
+    bql_unlock();
+
+    return (env->mcg_cap & MCG_CAP_BANKS_MASK) > KVM_MCE_BANK &&
+           (!(env->mcg_cap & MCG_CTL_P) || env->mcg_ctl == ~(uint64_t)0) &&
+           env->mce_banks[KVM_MCE_BANK * 4] == ~(uint64_t)0;
+}
+
+/*
+ * KVM could not emulate an instruction that accessed an address without a
+ * memslot. The instruction has not been executed, and RIP still points to it.
+ */
+static int kvm_handle_mmio_emul_failure(X86CPU *cpu, struct kvm_run *run)
+{
+    CPUState *cs = CPU(cpu);
+    CPUX86State *env = &cpu->env;
+    hwaddr paddr = run->memory_fault.gpa;
+    MemoryRegionSection section;
+    bool is_ram = false;
+    bool is_cxl = false;
+    uint8_t byte;
+
+    section = memory_region_find(get_system_memory(), paddr, 1);
+    if (section.mr) {
+        is_ram = memory_region_is_ram(section.mr) &&
+                 !memory_region_is_ram_device(section.mr);
+        is_cxl = section.mr->ops == &cfmws_ops;
+        memory_region_unref(section.mr);
+    }
+
+    /* The address is being backed by RAM again, so retry the instruction. */
+    if (is_ram) {
+        return 0;
+    }
+
+    /*
+     * Reading from a CXL fixed window has no side effects, so use a read to
+     * check if the address is inaccessible. If the guest can't receive a #MC,
+     * use a #UD instead, as retrying the instruction would never make progress.
+     */
+    if (is_cxl &&
+        (address_space_read(&address_space_memory, paddr,
+                            MEMTXATTRS_UNSPECIFIED, &byte, 1) & MEMTX_ERROR) &&
+        kvm_mce_deliverable(cpu)) {
+        /*
+         * Leave the KVM_RUN loop so that kvm_arch_process_async_events()
+         * injects the #MC. There is no register state to roll back.
+         */
+        env->mmio_mce_pending = true;
+        env->mmio_mce_regs_valid = false;
+        env->mmio_mce_paddr = paddr;
+        return EXCP_INTERRUPT;
+    }
+
+    /*
+     * Inject a #UD, as KVM does by default. Unlike the default, the VM is not
+     * stopped if the guest was in kernel mode, the guest handles the #UD.
+     */
+    bql_lock();
+    kvm_cpu_synchronize_state(cs);
+    kvm_queue_exception(env, EXCP06_ILLOP, 0, 0);
+    env->has_error_code = 0;
+    bql_unlock();
+    return 0;
+}
+
 int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
 {
     X86CPU *cpu = X86_CPU(cs);
@@ -6584,6 +6679,10 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
     KVMState *state;
 
     switch (run->exit_reason) {
+    case KVM_EXIT_MEMORY_FAULT:
+        /* Only called for KVM_MEMORY_EXIT_FLAG_EMUL_FAILURE */
+        ret = kvm_handle_mmio_emul_failure(cpu, run);
+        break;
     case KVM_EXIT_HLT:
         DPRINTF("handle_hlt\n");
         bql_lock();
