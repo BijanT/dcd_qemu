@@ -32,6 +32,7 @@
 #include "trace.h"
 #include "qemu/error-report.h"
 #include "migration/misc.h"
+#include "system/eph-mem.h"
 #include "system/reset.h"
 #include "hw/virtio/virtio-bus.h"
 #include "hw/virtio/virtio-access.h"
@@ -90,6 +91,11 @@ static void balloon_inflate_page(VirtIOBalloon *balloon,
      * host address? */
     rb = qemu_ram_block_from_host(addr, false, &rb_offset);
     rb_page_size = qemu_ram_pagesize(rb);
+
+    /* Don't inflate eph-mem pages because that will mess with the accounting */
+    if (eph_mem_backend_from_ram_block(rb)) {
+        return;
+    }
 
     if (rb_page_size == BALLOON_PAGE_SIZE) {
         /* Easy case */
@@ -362,6 +368,9 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
             size_t size = elem->in_sg[i].iov_len;
             ram_addr_t ram_offset;
             RAMBlock *rb;
+            HostMemoryBackend *backend = NULL;
+            uint64_t present = 0;
+            int ret;
 
             /*
              * There is no need to check the memory section to see if
@@ -389,7 +398,27 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
                 continue;
             }
 
-            ram_block_discard_range(rb, ram_offset, size);
+            backend = eph_mem_backend_from_ram_block(rb);
+            /*
+             * We can't unaccount the memory we are about to unmap now, because
+             * it is still mapped. We can't count how many pages in the region
+             * are mapped after the call to ram_block_discard_range, because
+             * those pages will be unmapped. So, to accurately account for the
+             * number of pages to decrement from the faulted_count, get a count
+             * here, then update the count after the pages are unmapped.
+             * If we can't count them, leave the pages mapped rather than
+             * freeing memory that would stay accounted as faulted in.
+             */
+            if (backend &&
+                eph_mem_count_present(backend, ram_offset, size, &present)) {
+                continue;
+            }
+
+            ret = ram_block_discard_range(rb, ram_offset, size);
+
+            if (backend && ret == 0) {
+                eph_mem_account_discard(backend, present);
+            }
         }
 
 skip_element:

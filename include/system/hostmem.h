@@ -98,7 +98,8 @@ struct HostMemoryBackend {
      */
     uint64_t *revoked_size;
     /*
-     * Only mutated in eBPF in bpf mode, so single atomic reads are sufficient.
+     * In eBPF mode, this is mutated in eBPF and QEMU, so a QEMU mutex will not
+     * guarantee mutual exclusion. However, atomic decrements in QEMU are safe.
      * In userfaultfd mode, this is mutated only in the fault thread, so using
      * a mutex or atomic reads is sufficient.
      */

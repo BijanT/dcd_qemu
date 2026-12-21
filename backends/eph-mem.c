@@ -11,6 +11,7 @@
 #include "qapi/qapi-events-eph-mem.h"
 #include "system/eph-mem.h"
 #include "system/hostmem.h"
+#include "system/ramblock.h"
 #include "qapi/error.h"
 #include "trace.h"
 
@@ -72,6 +73,93 @@ static bool eph_mem_is_initialized(HostMemoryBackend *backend)
 {
     return backend->userfault_fd != -1 ||
            ebpf_fault_is_loaded(&backend->bpf_fault_ctx);
+}
+
+/*
+ * Store in *present the number of bytes in the given range of the backend that
+ * are present in the guest. Returns 0 on success or -errno on failure, in which
+ * case *present is not modified.
+ */
+int eph_mem_count_present(HostMemoryBackend *backend, uint64_t offset,
+    uint64_t length, uint64_t *present)
+{
+    RAMBlock *rb = backend->mr.ram_block;
+    uint64_t count = 0;
+    uint64_t page_size = qemu_ram_pagesize(rb);
+    uint64_t page_count = length / page_size;
+    size_t host_page_size = qemu_real_host_page_size();
+    size_t vec_stride = page_size / host_page_size;
+    g_autofree unsigned char *vec = NULL;
+    uint64_t i;
+
+    /*
+     * In userfaultfd mode, faulted_size is synchronized with donatable_mutex
+     * rather than atomics, so eph_mem_account_discard() can't safely update it.
+     * Fail so the caller leaves the memory mapped.
+     */
+    if (backend->use_userfaultfd) {
+        return -ENOTSUP;
+    }
+
+    if (page_count == 0) {
+        *present = 0;
+        return 0;
+    }
+
+    vec = g_malloc(page_count * vec_stride);
+    if (mincore(ramblock_ptr(rb, offset), page_count * page_size, vec)) {
+        return -errno;
+    }
+
+    /* Every base page of a huge page has the same value, so check the first */
+    for (i = 0; i < page_count; i++) {
+        if (vec[i * vec_stride] & 1) {
+            count++;
+        }
+    }
+
+    *present = count * page_size;
+    return 0;
+}
+
+/*
+ * amt bytes have been unmapped from the backend, so remove it from the
+ * accounting of faulted in memory
+ */
+void eph_mem_account_discard(HostMemoryBackend *backend, uint64_t amt)
+{
+    uint64_t old_faulted_size;
+    uint64_t new_faulted_size;
+    uint64_t cmpxchg_ret;
+
+    do {
+        old_faulted_size = qatomic_read(backend->faulted_size);
+        new_faulted_size = old_faulted_size - MIN(amt, old_faulted_size);
+        cmpxchg_ret = qatomic_cmpxchg(backend->faulted_size, old_faulted_size,
+                                      new_faulted_size);
+    } while (cmpxchg_ret != old_faulted_size);
+
+    if (amt > old_faulted_size) {
+        warn_report_once("%s: discarded %" PRIu64 " bytes, but only %" PRIu64
+                         " bytes were accounted as faulted in",
+                         backend->canonical_path, amt, old_faulted_size);
+    }
+
+    event_notifier_set(&backend->donatable_return_notifier);
+}
+
+HostMemoryBackend *eph_mem_backend_from_ram_block(RAMBlock *rb)
+{
+    Object *owner = memory_region_owner(rb->mr);
+    HostMemoryBackend *backend = NULL;
+
+    backend = (HostMemoryBackend *)object_dynamic_cast(owner,
+        TYPE_MEMORY_BACKEND);
+    if (!backend || !backend->donatable || !eph_mem_is_initialized(backend)) {
+        return NULL;
+    }
+
+    return backend;
 }
 
 static HostMemoryBackend *eph_mem_backend_from_path(const char *path,
@@ -596,22 +684,10 @@ int eph_mem_backend_init(HostMemoryBackend *backend, Error **errp)
         return -1;
     }
 
-    /*
-     * Disable discarding ram blocks. This is to prevent us from overcounting
-     * faulted in memory after some of the memory have been removed, say from
-     * ballooning.
-     * TODO: Replace this with a RamDiscardListener that can be used to signal
-     * when RAM is being removed instead of this heavy handed approach.
-     */
-    if (ram_block_discard_disable(true)) {
-        error_setg(errp, "Failed to disable ram block discarding");
-        return -1;
-    }
-
     backend->canonical_path = object_get_canonical_path(OBJECT(backend));
     if (!backend->canonical_path) {
         error_setg(errp, "Failed to get canonical path for memory backend");
-        goto enable_discard;
+        return -1;
     }
 
     if (event_notifier_init(&backend->donatable_exit_notifier, 0)) {
@@ -629,16 +705,16 @@ int eph_mem_backend_init(HostMemoryBackend *backend, Error **errp)
 
     if (backend->use_userfaultfd) {
         if (eph_mem_userfaultfd_init(backend, errp)) {
-            goto cleanup_return_notifier;
+            goto cleanup_mutex;
         }
     } else {
         if (eph_mem_bpf_fault_init(backend, errp)) {
-            goto cleanup_return_notifier;
+            goto cleanup_mutex;
         }
     }
 
     return 0;
-cleanup_return_notifier:
+cleanup_mutex:
     qemu_mutex_destroy(&backend->donatable_mutex);
     event_notifier_cleanup(&backend->donatable_return_notifier);
 cleanup_exit_notifier:
@@ -646,8 +722,6 @@ cleanup_exit_notifier:
 cleanup_path:
     g_free(backend->canonical_path);
     backend->canonical_path = NULL;
-enable_discard:
-    ram_block_discard_disable(false);
     return -1;
 }
 
@@ -691,8 +765,6 @@ void eph_mem_backend_finalize(HostMemoryBackend *backend)
 
     event_notifier_cleanup(&backend->donatable_exit_notifier);
     event_notifier_cleanup(&backend->donatable_return_notifier);
-
-    ram_block_discard_disable(false);
 }
 
 EphMemDonateResult *qmp_eph_mem_donate_capacity(const char *path, uint64_t size,
