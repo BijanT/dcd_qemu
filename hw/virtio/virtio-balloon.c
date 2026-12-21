@@ -399,6 +399,10 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
             }
 
             backend = eph_mem_backend_from_ram_block(rb);
+            if (!backend && dev->report_donatable_only) {
+                continue;
+            }
+
             /*
              * We can't unaccount the memory we are about to unmap now, because
              * it is still mapped. We can't count how many pages in the region
@@ -898,6 +902,13 @@ static void virtio_balloon_device_realize(DeviceState *dev, Error **errp)
     VirtIOBalloon *s = VIRTIO_BALLOON(dev);
     int ret;
 
+    if (s->report_donatable_only &&
+        !virtio_has_feature(s->host_features, VIRTIO_BALLOON_F_REPORTING)) {
+        error_setg(errp, "'free-page-reporting-donatable-only' requires "
+                   "'free-page-reporting'");
+        return;
+    }
+
     virtio_init(vdev, VIRTIO_ID_BALLOON, virtio_balloon_config_size(s));
 
     ret = qemu_add_balloon_handler(virtio_balloon_to_target,
@@ -1076,6 +1087,8 @@ static const Property virtio_balloon_properties[] = {
                     VIRTIO_BALLOON_F_PAGE_POISON, true),
     DEFINE_PROP_BIT("free-page-reporting", VirtIOBalloon, host_features,
                     VIRTIO_BALLOON_F_REPORTING, false),
+    DEFINE_PROP_BOOL("free-page-reporting-donatable-only", VirtIOBalloon,
+                     report_donatable_only, false),
     /* QEMU 4.0 accidentally changed the config size even when free-page-hint
      * is disabled, resulting in QEMU 3.1 migration incompatibility.  This
      * property retains this quirk for QEMU 4.1 machine types.

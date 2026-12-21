@@ -69,6 +69,11 @@ struct VirtIOBalloon {
     int64_t stats_last_update;
     int64_t stats_poll_interval;
     uint32_t host_features;
+    /*
+     * Only discard free pages reported by the guest if they are backed by a
+     * donatable eph-mem backend.
+     */
+    bool report_donatable_only;
 
     uint32_t poison_val;
 
