@@ -162,6 +162,36 @@ HostMemoryBackend *eph_mem_backend_from_ram_block(RAMBlock *rb)
     return backend;
 }
 
+static int eph_mem_add_donatable_size(Object *obj, void *opaque)
+{
+    uint64_t *total = opaque;
+    HostMemoryBackend *backend;
+
+    backend = (HostMemoryBackend *)object_dynamic_cast(obj,
+        TYPE_MEMORY_BACKEND);
+    if (backend && backend->donatable &&
+        host_memory_backend_is_mapped(backend)) {
+        *total += backend->size;
+    }
+
+    return 0;
+}
+
+/*
+ * Return the total size of donatable memory that is in use by the VM.
+ * Donatable memory is managed by eph-mem rather than by ballooning, so balloon
+ * devices exclude it from the VM's memory size when interpreting targets.
+ * This assumes that donatable backends are only used by base RAM or pc-dimms.
+ */
+uint64_t eph_mem_get_donatable_size(void)
+{
+    uint64_t total = 0;
+
+    object_child_foreach_recursive(object_get_objects_root(),
+                                   eph_mem_add_donatable_size, &total);
+    return total;
+}
+
 static HostMemoryBackend *eph_mem_backend_from_path(const char *path,
     Error **errp)
 {

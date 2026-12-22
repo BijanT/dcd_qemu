@@ -16,6 +16,7 @@ HostMemoryBackend *eph_mem_backend_from_ram_block(RAMBlock *rb);
 int eph_mem_count_present(HostMemoryBackend *backend, uint64_t offset,
     uint64_t length, uint64_t *present);
 void eph_mem_account_discard(HostMemoryBackend *backend, uint64_t amt);
+uint64_t eph_mem_get_donatable_size(void);
 
 #else
 
@@ -46,6 +47,11 @@ static inline int eph_mem_count_present(HostMemoryBackend *backend,
 static inline void eph_mem_account_discard(HostMemoryBackend *backend,
     uint64_t amt)
 {
+}
+
+static inline uint64_t eph_mem_get_donatable_size(void)
+{
+    return 0;
 }
 
 #endif /* CONFIG_LINUX */

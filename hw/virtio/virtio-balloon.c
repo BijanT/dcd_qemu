@@ -777,11 +777,18 @@ static void virtio_balloon_get_config(VirtIODevice *vdev, uint8_t *config_data)
 static ram_addr_t get_current_ram_size(void)
 {
     MachineState *machine = MACHINE(qdev_get_machine());
+    ram_addr_t size = machine->ram_size;
+
     if (machine->device_memory) {
-        return machine->ram_size + machine->device_memory->dimm_size;
-    } else {
-        return machine->ram_size;
+        size += machine->device_memory->dimm_size;
     }
+
+    /*
+     * Donatable eph-mem memory can't be ballooned, so leave it out. That way a
+     * target that doesn't know about it (e.g., from libvirt, when the backend
+     * is added with <qemu:arg>) doesn't inflate the balloon.
+     */
+    return size - MIN(size, eph_mem_get_donatable_size());
 }
 
 static bool virtio_balloon_page_poison_support(void *opaque)
