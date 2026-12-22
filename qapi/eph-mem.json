@@ -82,3 +82,18 @@
   'data': { 'path': 'str', 'size': 'uint64', '*id': 'int' },
   'if': 'CONFIG_LINUX'
 }
+
+##
+# @EPH_MEM_AVAILABLE:
+#
+# Event emitted by QEMU to indicate that the donor has freed memory
+# that can now be donated as ephemeral memory.
+#
+# @path: path in the QOM tree to the memory object that has newly
+#    available capacity for donation.
+#
+##
+{ 'event': 'EPH_MEM_AVAILABLE',
+  'data': { 'path': 'str' },
+  'if': 'CONFIG_LINUX'
+}

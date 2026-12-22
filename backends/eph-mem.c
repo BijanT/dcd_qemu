@@ -131,6 +131,12 @@ void eph_mem_account_discard(HostMemoryBackend *backend, uint64_t amt)
     uint64_t old_faulted_size;
     uint64_t new_faulted_size;
     uint64_t cmpxchg_ret;
+    uint64_t donated_size;
+    uint64_t old_used;
+    uint64_t old_chunks;
+    uint64_t new_chunks;
+    uint64_t new_used;
+    bool any_revoked;
 
     do {
         old_faulted_size = qatomic_read(backend->faulted_size);
@@ -143,6 +149,34 @@ void eph_mem_account_discard(HostMemoryBackend *backend, uint64_t amt)
         warn_report_once("%s: discarded %" PRIu64 " bytes, but only %" PRIu64
                          " bytes were accounted as faulted in",
                          backend->canonical_path, amt, old_faulted_size);
+    }
+
+    /*
+     * It's OK not to take the lock here. If we erroneously tell the
+     * orchestrator that memory is available when it's not, the orchestrator's
+     * request will just be rejected later.
+     */
+    donated_size = qatomic_read(backend->donated_size);
+    old_used = donated_size + old_faulted_size;
+    if (old_used <= backend->size) {
+        old_chunks = (backend->size - old_used) / EPH_MEM_DONATION_GRANULARITY;
+    } else {
+        old_chunks = 0;
+    }
+    new_used = donated_size + new_faulted_size;
+    if (new_used <= backend->size) {
+        new_chunks = (backend->size - new_used) / EPH_MEM_DONATION_GRANULARITY;
+    } else {
+        new_chunks = 0;
+    }
+
+    /*
+     * If this makes a new chunk of ephemeral memory available for donation,
+     * we should let the orchestrator know.
+     */
+    any_revoked = qatomic_read(backend->revoked_size) != 0;
+    if (new_chunks > old_chunks && new_chunks > 1 && !any_revoked) {
+        qapi_event_send_eph_mem_available(backend->canonical_path);
     }
 
     event_notifier_set(&backend->donatable_return_notifier);
@@ -919,6 +953,21 @@ void qmp_eph_mem_return_capacity(const char *path, uint64_t size, bool has_id,
             cmpxchg_ret = qatomic_cmpxchg(backend->revoked_size, old_revoked_size,
                 new_revoked_size);
         } while (cmpxchg_ret != old_revoked_size);
+
+        /*
+         * eph_mem_account_discard() does not notify the orchestrator that
+         * memory is available if there is an outstanding revoke. Therefore,
+         * if we have at least 2 available chunks to donate after the revoke,
+         * we should let the orchestrator know now.
+         */
+        if (new_revoked_size == 0) {
+            uint64_t used_size = eph_mem_get_used_size(backend);
+            uint64_t available_chunks = backend->size >= used_size ?
+                (backend->size - used_size) / EPH_MEM_DONATION_GRANULARITY : 0;
+            if (available_chunks > 1) {
+                qapi_event_send_eph_mem_available(backend->canonical_path);
+            }
+        }
         event_notifier_set(&backend->donatable_return_notifier);
     }
     return_time_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
